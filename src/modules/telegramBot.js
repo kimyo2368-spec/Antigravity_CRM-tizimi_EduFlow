@@ -1,6 +1,6 @@
 import { db } from '../services/db.js';
 import { auth } from '../services/auth.js';
-import { closeModal, delegateClicks, escapeHTML, openModal, showConfirm, showToast } from '../utils/helpers.js';
+import { closeModal, delegateClicks, escapeHTML, genId, getTashkentDateTimeStr, openModal, showConfirm, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS } from '../types/index.js';
 
   function renderTelegramBot() {
@@ -47,10 +47,13 @@ import { ROLE_LABELS } from '../types/index.js';
           telegramBotToken: token,
           telegramDefaultChatId: chatId
         }));
-        // Live send to Telegram Bot API (via corsproxy.io to bypass CORS and ISP blocks without VPN)
+        // Live send to Telegram Bot API (custom proxy or corsproxy.io fallback)
         var targetUrl = 'https://api.telegram.org/bot' + token + '/sendMessage';
-        var proxyUrl = 'https://corsproxy.io/?' + encodeURIComponent(targetUrl);
-        showToast('Xabar yuborilmoqda (VPNsiz)...', 'info');
+        var customProxy = (currentSettings.telegramProxyUrl || '').trim();
+        var proxyUrl = customProxy
+          ? (customProxy.indexOf('?') !== -1 || customProxy.slice(-1) === '/' ? customProxy + encodeURIComponent(targetUrl) : customProxy)
+          : ('https://corsproxy.io/?' + encodeURIComponent(targetUrl));
+        showToast('Xabar yuborilmoqda...', 'info');
         fetch(proxyUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -63,7 +66,7 @@ import { ROLE_LABELS } from '../types/index.js';
           return res.json();
         }).then(function(data) {
           if (data.ok) {
-            db.insert('telegramLog', { id: crypto.randomUUID(), text: 'YUBORILDI (' + chatId + '): ' + text, date: new Date().toLocaleString('uz-UZ') });
+            db.insert('telegramLog', { id: genId('tg'), text: 'YUBORILDI (' + chatId + '): ' + text, date: getTashkentDateTimeStr() });
             if (el) el.value = '';
             showToast('Telegram xabar muvaffaqiyatli yuborildi!', 'success');
             renderTelegramBot();

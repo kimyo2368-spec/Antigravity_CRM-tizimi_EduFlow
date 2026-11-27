@@ -1,10 +1,14 @@
 import { db } from '../services/db.js';
-import { auth } from '../services/auth.js';
-import { closeModal, delegateClicks, escapeHTML, hashPassword, openModal, showConfirm, showToast } from '../utils/helpers.js';
+import { auth, SESSION_KEY } from '../services/auth.js';
+import { closeModal, delegateClicks, escapeHTML, genId, generateCode, hashPasswordAsync, isValidPhone, openModal, showConfirm, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS } from '../types/index.js';
 
   function renderAdmins() {
-    var users = db.get('users', function(u) { return u.role !== 'teacher' && u.role !== 'student' && u.role !== 'parent'; });
+    var ab = auth.getActiveBranch();
+    var currentUser = auth.getCurrentUser();
+    var users = db.get('users', function(u) {
+      return u && u.role !== 'teacher' && u.role !== 'student' && u.role !== 'parent' && (ab === 'all' || u.branchId === ab || u.branchId === 'all');
+    });
     var branches = db.get('branches');
     var container = document.getElementById('module-content');
     if (!container) return;
@@ -12,14 +16,19 @@ import { ROLE_LABELS } from '../types/index.js';
     users.forEach(function(u) {
       var br = branches.find(function(b) { return b.id === u.branchId; });
       var brName = u.branchId === 'all' ? 'Barcha filiallar' : (br ? br.name : '-');
-      rowsHTML += '<tr>' +
-        '<td><strong>' + escapeHTML(u.fullName) + '</strong></td>' +
+      var isDeactivated = !!(u.isFired || u.isActive === false);
+      var isSelf = currentUser && currentUser.id === u.id;
+      rowsHTML += '<tr' + (isDeactivated ? ' style="opacity:0.6;"' : '') + '>' +
+        '<td><strong>' + escapeHTML(u.fullName) + '</strong> ' + (isSelf ? '<span class="badge badge-info">Siz</span>' : '') + '</td>' +
         '<td>' + escapeHTML(ROLE_LABELS[u.role] || u.role) + '</td>' +
         '<td>' + escapeHTML(u.email) + '</td>' +
         '<td>' + escapeHTML(brName) + '</td>' +
         '<td>' + escapeHTML(u.phone) + '</td>' +
-        '<td class="text-right">' +
-          '<button class="btn btn-secondary btn-xs" data-action="edit-admin" data-id="' + u.id + '"><i class="fa-solid fa-pen"></i></button>' +
+        '<td><span class="badge ' + (isDeactivated ? 'badge-danger' : 'badge-success') + '">' + (isDeactivated ? 'Bloklangan' : 'Faol') + '</span></td>' +
+        '<td class="text-right" style="display:flex; gap:6px; justify-content:flex-end;">' +
+          '<button class="btn btn-secondary btn-xs" data-action="edit-admin" data-id="' + u.id + '" title="Tahrirlash"><i class="fa-solid fa-pen"></i></button>' +
+          (!isSelf ? '<button class="btn ' + (isDeactivated ? 'btn-success' : 'btn-warning') + ' btn-xs" data-action="toggle-admin" data-id="' + u.id + '" data-fire="' + (!isDeactivated) + '" title="' + (isDeactivated ? 'Tiklash' : 'Bloklash') + '"><i class="fa-solid ' + (isDeactivated ? 'fa-user-check' : 'fa-user-slash') + '"></i></button>' +
+          '<button class="btn btn-danger btn-xs" data-action="delete-admin" data-id="' + u.id + '" data-name="' + escapeHTML(u.fullName) + '" title="O\'chirish"><i class="fa-solid fa-trash"></i></button>' : '') +
         '</td>' +
       '</tr>';
     });
@@ -40,7 +49,7 @@ import { ROLE_LABELS } from '../types/index.js';
       '</div>' +
       '<div class="table-responsive glass-card">' +
         '<table class="data-table">' +
-          '<thead><tr><th>F.I.SH</th><th>Rol</th><th>Login (Email)</th><th>Filial</th><th>Telefon</th><th>Amal</th></tr></thead>' +
+          '<thead><tr><th>F.I.SH</th><th>Rol</th><th>Login (Email)</th><th>Filial</th><th>Telefon</th><th>Holat</th><th class="text-right">Amal</th></tr></thead>' +
           '<tbody>' + rowsHTML + '</tbody>' +
         '</table>' +
       '</div>' +
@@ -103,38 +112,70 @@ import { ROLE_LABELS } from '../types/index.js';
         document.getElementById('ad-edit-phone').value = u.phone || '';
         openModal('modal-admin-edit');
       },
+      'toggle-admin': function(btn) {
+        var id = btn.dataset.id;
+        var fire = btn.dataset.fire === 'true';
+        var target = db.getById('users', id);
+        if (!target) return;
+        if (fire && target.role === 'super_admin') {
+          var activeSupers = db.get('users', function(u) { return u && u.role === 'super_admin' && !u.isFired && u.isActive !== false; });
+          if (activeSupers.length <= 1) { showToast("Oxirgi faol Super Adminni bloklab bo'lmaydi!", 'error'); return; }
+        }
+        db.update('users', id, { isFired: fire, isActive: !fire });
+        showToast(fire ? "Xodim hisobi bloklandi!" : "Xodim hisobi tiklandi!", 'info');
+        renderAdmins();
+      },
+      'delete-admin': function(btn) {
+        var id = btn.dataset.id;
+        var target = db.getById('users', id);
+        if (!target) return;
+        if (target.role === 'super_admin') {
+          var supers = db.get('users', function(u) { return u && u.role === 'super_admin'; });
+          if (supers.length <= 1) { showToast("Oxirgi Super Adminni o'chirib bo'lmaydi!", 'error'); return; }
+        }
+        showConfirm("'" + btn.dataset.name + "' xodimini tizimdan o'chirishni tasdiqlaysizmi?", function() {
+          db.remove('users', id);
+          showToast("Xodim o'chirildi!", 'warning');
+          renderAdmins();
+        });
+      },
       'close-modal': function(btn) {
         closeModal(btn.dataset.modal);
       }
     });
     var formAdd = document.getElementById('form-admin-add');
-    if (formAdd) formAdd.addEventListener('submit', function(e) {
+    if (formAdd) formAdd.addEventListener('submit', async function(e) {
       e.preventDefault();
       var email = document.getElementById('ad-email').value.trim().toLowerCase();
       var pass = document.getElementById('ad-pass').value.trim();
       var phone = document.getElementById('ad-phone').value.trim();
+      if (!isValidPhone(phone)) { showToast("Telefon formati noto'g'ri (Kamida 9 ta raqam)!", 'warning'); return; }
       var existing = db.get('users').find(function(usr) { return usr.email.toLowerCase() === email; });
       if (existing) { showToast('Bu email allaqachon band!', 'error'); return; }
+      var passHash = await hashPasswordAsync(pass);
       db.insert('users', {
-        id: crypto.randomUUID(),
-        code: 'US-' + String(db.get('users').length + 1).padStart(6, '0'),
+        id: genId('u'),
+        code: generateCode('USER', 'users'),
         fullName: document.getElementById('ad-name').value.trim(),
         email: email,
-        passwordHash: hashPassword(pass),
+        passwordHash: passHash,
         role: document.getElementById('ad-role').value,
         branchId: document.getElementById('ad-branch').value,
-        phone: phone
+        phone: phone,
+        isFired: false
       });
       showToast("Yangi xodim qo'shildi!", 'success');
       closeModal('modal-admin-add');
       renderAdmins();
     });
     var formEdit = document.getElementById('form-admin-edit');
-    if (formEdit) formEdit.addEventListener('submit', function(e) {
+    if (formEdit) formEdit.addEventListener('submit', async function(e) {
       e.preventDefault();
       var id = document.getElementById('ad-edit-id').value;
       var email = document.getElementById('ad-edit-email').value.trim().toLowerCase();
       var newPass = document.getElementById('ad-edit-pass').value.trim();
+      var phone = document.getElementById('ad-edit-phone').value.trim();
+      if (!isValidPhone(phone)) { showToast("Telefon formati noto'g'ri (Kamida 9 ta raqam)!", 'warning'); return; }
       var existing = db.get('users').find(function(usr) { return usr.email.toLowerCase() === email && usr.id !== id; });
       if (existing) { showToast('Bu email allaqachon band!', 'error'); return; }
       var updates = {
@@ -142,22 +183,28 @@ import { ROLE_LABELS } from '../types/index.js';
         email: email,
         role: document.getElementById('ad-edit-role').value,
         branchId: document.getElementById('ad-edit-branch').value,
-        phone: document.getElementById('ad-edit-phone').value.trim()
+        phone: phone
       };
       if (newPass) {
-        updates.passwordHash = hashPassword(newPass);
-      }
-      // Automatically update session if editing self (only name/role/branch matter mostly)
-      var curr = auth.getCurrentUser();
-      if (curr && curr.id === id) {
-         if (newPass) curr.passwordHash = updates.passwordHash;
-         curr.fullName = updates.fullName;
-         curr.email = updates.email;
-         curr.role = updates.role;
-         curr.branchId = updates.branchId;
-         // auth module will re-save session via db sync basically or manual
+        if (newPass.length < 6) { showToast("Parol kamida 6 belgidan iborat bo'lishi kerak!", 'warning'); return; }
+        updates.passwordHash = await hashPasswordAsync(newPass);
       }
       db.update('users', id, updates);
+      var curr = auth.getCurrentUser();
+      if (curr && curr.id === id) {
+        curr.fullName = updates.fullName;
+        curr.email = updates.email;
+        curr.role = updates.role;
+        curr.branchId = updates.branchId;
+        curr.phone = updates.phone;
+        var sessionPayload = JSON.stringify({ id: curr.id, code: curr.code, fullName: curr.fullName, email: curr.email, role: curr.role, branchId: curr.branchId, phone: curr.phone });
+        if (localStorage.getItem(SESSION_KEY)) localStorage.setItem(SESSION_KEY, sessionPayload);
+        else if (sessionStorage.getItem(SESSION_KEY)) sessionStorage.setItem(SESSION_KEY, sessionPayload);
+        if (window.eduFlowApp) {
+          window.eduFlowApp.updateUserWidget();
+          window.eduFlowApp.populateBranchSelector();
+        }
+      }
       showToast("Xodim ma'lumotlari yangilandi!", 'success');
       closeModal('modal-admin-edit');
       renderAdmins();

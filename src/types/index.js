@@ -16,7 +16,9 @@
     teacher: ['dashboard', 'groups', 'attendance', 'homework', 'certificates', 'calendar'],
     cashier: ['dashboard', 'students', 'payments', 'reports'],
     finance: ['dashboard', 'students', 'groups', 'payments', 'finance', 'reports', 'calendar'],
-    call_center: ['dashboard', 'leads', 'students']
+    call_center: ['dashboard', 'leads', 'students'],
+    student: ['dashboard', 'calendar'],
+    parent: ['dashboard']
   };
   var DEFAULT_SETTINGS = {
     centerName: 'EduFlow Center',
@@ -27,6 +29,7 @@
     marketingExpense: 1500000,
     telegramBotToken: '',
     telegramDefaultChatId: '',
+    telegramProxyUrl: '',
     aiApiKey: '',
     attendanceSmsEnabled: true,
     autoBackupDaily: true

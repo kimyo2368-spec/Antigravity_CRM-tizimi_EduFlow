@@ -1,16 +1,22 @@
 import { db } from '../services/db.js';
 import { auth } from '../services/auth.js';
-import { closeModal, delegateClicks, escapeHTML, openModal, sendTelegramNotification, showConfirm, showToast } from '../utils/helpers.js';
+import { closeModal, delegateClicks, escapeHTML, genId, getTashkentDateISO, getTashkentMonth, openModal, sendTelegramNotification, showConfirm, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS } from '../types/index.js';
 
   window.attTab = window.attTab || 'daily';
   
   function renderAttendance() {
     var ab = auth.getActiveBranch();
-    var groups = db.get('groups', function(g) { return g && (ab === 'all' || g.branchId === ab); });
-    if (!window.attGroupId && groups.length > 0) window.attGroupId = groups[0].id;
-    if (!window.attDate) window.attDate = new Date().toISOString().split('T')[0];
-    if (!window.attHistoryMonth) window.attHistoryMonth = new Date().toISOString().slice(0, 7);
+    var currentUser = auth.getCurrentUser();
+    var isTeacher = currentUser && currentUser.role === 'teacher';
+    var groups = db.get('groups', function(g) {
+      return g && g.isActive !== false && (ab === 'all' || g.branchId === ab) && (!isTeacher || g.teacherId === currentUser.id);
+    });
+    if (!window.attGroupId || !groups.some(function(g) { return g.id === window.attGroupId; })) {
+      window.attGroupId = groups.length > 0 ? groups[0].id : '';
+    }
+    if (!window.attDate) window.attDate = getTashkentDateISO();
+    if (!window.attHistoryMonth) window.attHistoryMonth = getTashkentMonth();
     
     var students = db.get('students');
     var attendanceRecords = db.get('attendance');
@@ -35,10 +41,17 @@ import { ROLE_LABELS } from '../types/index.js';
       
     if (window.attTab === 'daily') {
       html += '<div class="form-group mb-0" style="flex:1; min-width:200px;"><label>Dars Sanasi</label><input type="date" id="att-date-select" class="form-input" value="' + window.attDate + '"></div></div>';
-      
+
+      // O(N) single pass to index today's group attendance by studentId
+      var dailyAttMap = {};
+      attendanceRecords.forEach(function(a) {
+        if (a && a.groupId === window.attGroupId && a.date === window.attDate) {
+          dailyAttMap[a.studentId] = a;
+        }
+      });
       var rowsHTML = '';
       groupStudents.forEach(function(s) {
-        var rec = attendanceRecords.find(function(a) { return a.groupId === window.attGroupId && a.studentId === s.id && a.date === window.attDate; });
+        var rec = dailyAttMap[s.id];
         var status = rec ? rec.status : '';
         rowsHTML += '<tr><td><strong>' + escapeHTML(s.code) + '</strong></td><td><strong>' + escapeHTML(s.fullName) + '</strong></td><td><div style="display:flex; gap:6px; flex-wrap:wrap; min-width:160px;">' +
           '<button class="btn ' + (status === 'present' ? 'btn-success' : 'btn-secondary') + ' btn-sm" style="flex:1; min-width:65px; padding:8px 4px; justify-content:center;" data-action="mark-att" data-student="' + s.id + '" data-status="present">Keldi</button>' +
@@ -47,37 +60,62 @@ import { ROLE_LABELS } from '../types/index.js';
           '<button class="btn ' + (status === 'excused' ? 'btn-warning' : 'btn-secondary') + ' btn-sm" style="flex:1; min-width:65px; padding:8px 4px; justify-content:center;" data-action="mark-att" data-student="' + s.id + '" data-status="excused">Sababli</button>' +
         '</div></td></tr>';
       });
+      if (groupStudents.length === 0) {
+        rowsHTML = '<tr><td colspan="3" class="text-center text-muted" style="padding:20px;">Bu guruhda hozircha o\'quvchilar yo\'q.</td></tr>';
+      }
       html += '<div class="table-responsive glass-card mb-4"><h3>' + (currentGroup ? escapeHTML(currentGroup.name) : 'Guruh') + ' — Dars Davomati</h3><table class="data-table mt-3"><thead><tr><th>ID KOD</th><th>O\'QUVCHI F.I.SH.</th><th>DAVOMAT HOLATI</th></tr></thead><tbody>' + rowsHTML + '</tbody></table></div>';
       
     } else {
       html += '<div class="form-group mb-0" style="flex:1; min-width:200px;"><label>Oyni Tanlang (Tarix)</label><input type="month" id="att-month-select" class="form-input" value="' + window.attHistoryMonth + '"></div></div>';
-      
-      html += '<div class="glass-card mb-4"><h3>📅 Oxirgi 12 oylik tarix (Umumiy ko\'rsatkichlar)</h3><div style="display:flex; overflow-x:auto; gap:12px; padding:12px 0;">';
+
+      // Build 12-month buckets + aggregate current history month & student absences in ONE pass over attendanceRecords
       var d = new Date();
       d.setDate(1);
+      var last12Months = [];
+      var monthStats = {};
       for (var i = 0; i < 12; i++) {
-        var mStr = d.toISOString().slice(0, 7);
-        var mAtt = attendanceRecords.filter(function(a) { return a.groupId === window.attGroupId && a.date.indexOf(mStr) === 0; });
-        var mTotal = mAtt.length;
-        var mPres = mAtt.filter(function(a) { return a.status === 'present'; }).length;
-        var mPerc = mTotal > 0 ? Math.round((mPres / mTotal) * 100) : 0;
-        
-        var isSelected = mStr === window.attHistoryMonth;
-        var bg = isSelected ? 'var(--primary-color)' : 'rgba(0,0,0,0.05)';
-        var col = isSelected ? '#fff' : 'var(--text-color)';
-        html += '<div style="min-width:120px; padding:16px; border-radius:8px; text-align:center; background:' + bg + '; color:' + col + '; cursor:pointer; border:1px solid var(--border-color); user-select:none;" data-action="select-history-month" data-month="' + mStr + '">' +
-          '<strong>' + mStr + '</strong><br><span style="font-size:20px; font-weight:bold;">' + mPerc + '%</span><br><small>Kelish ko\'rsatkichi</small>' +
-        '</div>';
+        var mStr = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+        last12Months.push(mStr);
+        monthStats[mStr] = { total: 0, present: 0 };
         d.setMonth(d.getMonth() - 1);
       }
+      var totalAttRecords = 0;
+      var presentCount = 0;
+      var absentCount = 0;
+      var lateCount = 0;
+      var excusedCount = 0;
+      var absentByStudent = {};
+      attendanceRecords.forEach(function(a) {
+        if (!a || a.groupId !== window.attGroupId || !a.date) return;
+        var aMonth = String(a.date).slice(0, 7);
+        if (monthStats[aMonth]) {
+          monthStats[aMonth].total++;
+          if (a.status === 'present') monthStats[aMonth].present++;
+        }
+        if (aMonth === window.attHistoryMonth) {
+          totalAttRecords++;
+          if (a.status === 'present') presentCount++;
+          else if (a.status === 'absent') {
+            absentCount++;
+            absentByStudent[a.studentId] = (absentByStudent[a.studentId] || 0) + 1;
+          } else if (a.status === 'late') lateCount++;
+          else if (a.status === 'excused') excusedCount++;
+        }
+      });
+
+      html += '<div class="glass-card mb-4"><h3>📅 Oxirgi 12 oylik tarix (Umumiy ko\'rsatkichlar)</h3><div style="display:flex; overflow-x:auto; gap:12px; padding:12px 0;">';
+      last12Months.forEach(function(mItem) {
+        var st = monthStats[mItem];
+        var mPerc = st.total > 0 ? Math.round((st.present / st.total) * 100) : 0;
+        var isSelected = mItem === window.attHistoryMonth;
+        var bg = isSelected ? 'var(--primary-color)' : 'rgba(0,0,0,0.05)';
+        var col = isSelected ? '#fff' : 'var(--text-color)';
+        html += '<div style="min-width:120px; padding:16px; border-radius:8px; text-align:center; background:' + bg + '; color:' + col + '; cursor:pointer; border:1px solid var(--border-color); user-select:none;" data-action="select-history-month" data-month="' + mItem + '">' +
+          '<strong>' + mItem + '</strong><br><span style="font-size:20px; font-weight:bold;">' + mPerc + '%</span><br><small>Kelish ko\'rsatkichi</small>' +
+        '</div>';
+      });
       html += '</div></div>';
-      
-      var groupAtt = attendanceRecords.filter(function(a) { return a.groupId === window.attGroupId && a.date.indexOf(window.attHistoryMonth) === 0; });
-      var totalAttRecords = groupAtt.length;
-      var presentCount = groupAtt.filter(function(a) { return a.status === 'present'; }).length;
-      var absentCount = groupAtt.filter(function(a) { return a.status === 'absent'; }).length;
-      var lateCount = groupAtt.filter(function(a) { return a.status === 'late'; }).length;
-      var excusedCount = groupAtt.filter(function(a) { return a.status === 'excused'; }).length;
+
       var presentPercent = totalAttRecords > 0 ? Math.round((presentCount / totalAttRecords) * 100) : 0;
       var absentPercent = totalAttRecords > 0 ? Math.round((absentCount / totalAttRecords) * 100) : 0;
       var latePercent = totalAttRecords > 0 ? Math.round((lateCount / totalAttRecords) * 100) : 0;
@@ -85,7 +123,7 @@ import { ROLE_LABELS } from '../types/index.js';
       
       var badAbsentees = [];
       groupStudents.forEach(function(s) {
-        var studentAbsences = groupAtt.filter(function(a) { return a.studentId === s.id && a.status === 'absent'; }).length;
+        var studentAbsences = absentByStudent[s.id] || 0;
         if (studentAbsences >= 2) { badAbsentees.push({ name: s.fullName, count: studentAbsences }); }
       });
       var absenteeWarnings = '';
@@ -130,14 +168,12 @@ import { ROLE_LABELS } from '../types/index.js';
         if (rec) {
           db.update('attendance', rec.id, { status: status, notified: false });
         } else {
-          db.insert('attendance', { id: crypto.randomUUID(), groupId: window.attGroupId, studentId: studentId, date: window.attDate, status: status, notified: false });
+          db.insert('attendance', { id: genId('at'), groupId: window.attGroupId, studentId: studentId, date: window.attDate, status: status, notified: false });
         }
         showToast('Davomat belgilandi: ' + status.toUpperCase(), 'info');
         renderAttendance();
       }
     });
   }
-  // ---------- X. EMPLOYEE ATTENDANCE ----------
-  var empAttDate = new Date().toISOString().split('T')[0];
 
 export { renderAttendance };

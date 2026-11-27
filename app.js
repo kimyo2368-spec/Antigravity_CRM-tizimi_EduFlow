@@ -1,7 +1,8 @@
 import { auth } from './src/services/auth.js';
 import { db } from './src/services/db.js';
 import { ROLE_LABELS } from './src/types/index.js';
-import { closeModal, escapeHTML, hashPassword, openModal, showConfirm, showLoading, showToast, sendTelegramNotification } from './src/utils/helpers.js';
+import { closeModal, escapeHTML, flushPendingSync, getTashkentDateISO, hashPasswordAsync, openModal, parseTimeRange, refreshBranchSelector, saveDailyAutoBackup, showConfirm, showLoading, showToast, sendTelegramNotification } from './src/utils/helpers.js';
+import { applyShellTranslations, t } from './src/utils/i18n.js';
 import { renderDashboard } from './src/modules/dashboard.js';
 import { renderStudents } from './src/modules/students.js';
 import { renderGroups } from './src/modules/groups.js';
@@ -22,6 +23,8 @@ import { renderAiCommandCenter } from './src/modules/aiCommandCenter.js';
 import { renderFinance } from './src/modules/finance.js';
 import { renderSettings } from './src/modules/settings.js';
 
+  var ALL_ROUTES = ['dashboard', 'students', 'groups', 'teachers', 'admins', 'branches', 'attendance', 'employeeAttendance', 'payments', 'leads', 'homework', 'certificates', 'telegramBot', 'finance', 'reports', 'calendar', 'monitoring', 'aiCommand', 'settings'];
+
   function EduFlowApp() {
     this.currentRoute = 'dashboard';
     this.sidebarOpen = false;
@@ -36,9 +39,9 @@ import { renderSettings } from './src/modules/settings.js';
     modal.style.display = 'flex';
     modal.innerHTML = '<div class="modal-content glass-card" style="padding:24px; max-width:400px;"><h3>🔑 Parolni O\'zgartirish</h3><form id="form-change-pass" class="mt-3"><div class="form-group"><label>Joriy Parol</label><input type="password" id="cp-old" class="form-input" required placeholder="Joriy parolingiz"></div><div class="form-group"><label>Yangi Parol</label><input type="password" id="cp-new" class="form-input" required minlength="6" placeholder="Yangi parol (min 6 belgi)"></div><div class="form-group"><label>Yangi Parolni Tasdiqlang</label><input type="password" id="cp-confirm" class="form-input" required placeholder="Takrorlang"></div><div class="modal-footer"><button type="button" class="btn btn-secondary" id="cp-cancel">Bekor qilish</button><button type="submit" class="btn btn-primary">Saqlash</button></div></form></div>';
     document.body.appendChild(modal);
-    modal.addEventListener('click', function(e) { if (e.target === modal) modal.remove(); });
-    document.getElementById('cp-cancel').addEventListener('click', function() { modal.remove(); });
-    document.getElementById('form-change-pass').addEventListener('submit', function(e) {
+    modal.addEventListener('click', function(e) { if (e.target === modal) { modal.remove(); flushPendingSync(); } });
+    document.getElementById('cp-cancel').addEventListener('click', function() { modal.remove(); flushPendingSync(); });
+    document.getElementById('form-change-pass').addEventListener('submit', async function(e) {
       e.preventDefault();
       var oldPass = document.getElementById('cp-old').value;
       var newPass = document.getElementById('cp-new').value;
@@ -48,8 +51,9 @@ import { renderSettings } from './src/modules/settings.js';
       var user = auth.getCurrentUser();
       if (!user) return;
       var dbUser = db.getById('users', user.id);
-      if (!dbUser || dbUser.passwordHash !== hashPassword(oldPass)) { showToast('Joriy parol noto\'g\'ri!', 'error'); return; }
-      db.update('users', user.id, { passwordHash: hashPassword(newPass) });
+      if (!dbUser || !(await auth.verifyPassword(oldPass, dbUser.passwordHash))) { showToast('Joriy parol noto\'g\'ri!', 'error'); return; }
+      var nextHash = await hashPasswordAsync(newPass);
+      db.update('users', user.id, { passwordHash: nextHash });
       showToast('Parol muvaffaqiyatli o\'zgartirildi!', 'success');
       modal.remove();
     });
@@ -57,6 +61,7 @@ import { renderSettings } from './src/modules/settings.js';
   EduFlowApp.prototype.init = function() {
     this.bindEvents();
     this.restoreTheme();
+    applyShellTranslations();
     this.setupConnectivity();
     this.startBackgroundTasks();
     this.checkAuthStatus();
@@ -64,13 +69,17 @@ import { renderSettings } from './src/modules/settings.js';
   
   EduFlowApp.prototype.startBackgroundTasks = function() {
     setInterval(function() {
+      if (!auth.isAuthenticated()) return;
+      var settings = db.getSettings();
+      var today = getTashkentDateISO();
+      if (settings.autoBackupDaily) {
+        saveDailyAutoBackup(today);
+      }
+      if (settings.attendanceSmsEnabled === false) return;
+
       // Toshkent vaqti bilan hisoblash
       var tzDateStr = new Date().toLocaleString("en-US", { timeZone: "Asia/Tashkent" });
       var nowTashkent = new Date(tzDateStr);
-      var year = nowTashkent.getFullYear();
-      var month = String(nowTashkent.getMonth() + 1).padStart(2, '0');
-      var day = String(nowTashkent.getDate()).padStart(2, '0');
-      var today = year + '-' + month + '-' + day;
       var currentMinutes = nowTashkent.getHours() * 60 + nowTashkent.getMinutes();
 
       var attendance = db.get('attendance');
@@ -84,22 +93,15 @@ import { renderSettings } from './src/modules/settings.js';
         var g = groups.find(function(x) { return x.id === att.groupId; });
         if (!g || !g.scheduleTime) return;
 
-        // scheduleTime format usually "14:00 - 16:00"
-        var parts = g.scheduleTime.split('-');
-        if (parts.length < 2) return;
-        
-        var endTimeStr = parts[1].trim(); // "16:00"
-        var timeParts = endTimeStr.split(':');
-        if (timeParts.length < 2) return;
-        
-        var endMinutes = parseInt(timeParts[0], 10) * 60 + parseInt(timeParts[1], 10);
-        
-        if (currentMinutes >= endMinutes) {
-          // Time to send!
-          db.update('attendance', att.id, { notified: true });
-          
+        var range = parseTimeRange(g.scheduleTime);
+        if (!range) return;
+
+        if (currentMinutes >= range.end) {
           var st = students.find(function(s) { return s.id === att.studentId; });
-          if (!st || !st.telegramChatId) return;
+          if (!st || !st.telegramChatId) {
+            db.update('attendance', att.id, { notified: true });
+            return;
+          }
 
           var textMap = {
             'present': '🟢 <b>KELDI</b> - Farzandingiz darsga ishtirok etdi.',
@@ -107,14 +109,18 @@ import { renderSettings } from './src/modules/settings.js';
             'late': '🟡 <b>KECHIKIB KELDI</b> - Farzandingiz bugungi darsga kechikib keldi.',
             'excused': '🔵 <b>SABABLI</b> - Farzandingiz bugungi darsdan sababli ruxsat so\'ragan.'
           };
-          
+
           var tgText = "📋 <b>DAVOMAT XABARNOMASI</b>\n\n" +
             "👤 <b>Talaba:</b> " + escapeHTML(st.fullName) + " (" + escapeHTML(st.code) + ")\n" +
             "📚 <b>Guruh:</b> " + escapeHTML(g.name) + "\n" +
             "📅 <b>Sana:</b> " + escapeHTML(today) + "\n\n" +
-            "Holati: " + (textMap[att.status] || att.status);
-          
-          sendTelegramNotification(st.telegramChatId, tgText);
+            "Holati: " + (textMap[att.status] || escapeHTML(att.status));
+
+          sendTelegramNotification(st.telegramChatId, tgText).then(function(ok) {
+            if (ok) {
+              db.update('attendance', att.id, { notified: true });
+            }
+          });
         }
       });
     }, 60000);
@@ -123,19 +129,28 @@ import { renderSettings } from './src/modules/settings.js';
   EduFlowApp.prototype.checkAuthStatus = function() {
     var loginOverlay = document.getElementById('login-overlay');
     var moduleContent = document.getElementById('module-content');
+    var logoEl = document.getElementById('header-logo-title');
+    var settings = db.getSettings();
+    if (logoEl && settings.logoText) logoEl.innerText = settings.logoText;
     if (auth.isAuthenticated()) {
       if (loginOverlay) loginOverlay.style.display = 'none';
       this.updateUserWidget();
       this.updateSidebarVisibility();
-      
+      // FIX #7: Branch selector ni DB dan dinamik to'ldirish
+      this.populateBranchSelector();
+
       var initialRoute = this.currentRoute;
       if (window.location.hash) {
           var hashRoute = window.location.hash.replace('#', '');
-          var validRoutes = ['dashboard', 'students', 'groups', 'teachers', 'admins', 'branches', 'attendance', 'employeeAttendance', 'payments', 'leads', 'homework', 'certificates', 'telegramBot', 'finance', 'reports', 'calendar', 'monitoring', 'aiCommand', 'settings'];
-          if (validRoutes.includes(hashRoute)) initialRoute = hashRoute;
+          if (ALL_ROUTES.includes(hashRoute)) initialRoute = hashRoute;
+      }
+      if (!auth.hasPermission(initialRoute)) {
+        initialRoute = ALL_ROUTES.find(function(r) { return auth.hasPermission(r); }) || 'dashboard';
       }
       this.navigate(initialRoute);
     } else {
+      this.currentRoute = 'dashboard';
+      this.updateUserWidget();
       if (loginOverlay) loginOverlay.style.display = 'flex';
       if (moduleContent) moduleContent.innerHTML = '';
     }
@@ -156,8 +171,7 @@ import { renderSettings } from './src/modules/settings.js';
     if (initEl) initEl.innerText = user.fullName.charAt(0).toUpperCase();
   };
   EduFlowApp.prototype.updateSidebarVisibility = function() {
-    var routes = ['dashboard', 'students', 'groups', 'teachers', 'admins', 'branches', 'attendance', 'employeeAttendance', 'payments', 'leads', 'homework', 'certificates', 'telegramBot', 'finance', 'reports', 'calendar', 'monitoring', 'aiCommand', 'settings'];
-    routes.forEach(function(route) {
+    ALL_ROUTES.forEach(function(route) {
       var btn = document.getElementById('nav-' + route);
       if (btn && btn.closest('.nav-item')) {
         btn.closest('.nav-item').style.display = auth.hasPermission(route) ? 'block' : 'none';
@@ -174,26 +188,27 @@ import { renderSettings } from './src/modules/settings.js';
     }
   };
   // FIX #16: Online/Offline detection
-  EduFlowApp.prototype.setupConnectivity = function() {
+  EduFlowApp.prototype.updateConnectivityBadge = function() {
     var badge = document.getElementById('sync-status-badge');
     var text = document.getElementById('sync-status-text');
-    function updateStatus() {
-      if (navigator.onLine) {
-        if (badge) { badge.classList.remove('offline'); badge.classList.add('online'); }
-        if (text) text.innerText = 'Online';
-      } else {
-        if (badge) { badge.classList.remove('online'); badge.classList.add('offline'); }
-        if (text) text.innerText = 'Offline';
-      }
+    if (navigator.onLine) {
+      if (badge) { badge.classList.remove('offline'); badge.classList.add('online'); }
+      if (text) text.innerText = t('online');
+    } else {
+      if (badge) { badge.classList.remove('online'); badge.classList.add('offline'); }
+      if (text) text.innerText = t('offline');
     }
+  };
+  EduFlowApp.prototype.setupConnectivity = function() {
+    var self = this;
+    function updateStatus() { self.updateConnectivityBadge(); }
     window.addEventListener('online', updateStatus);
     window.addEventListener('offline', updateStatus);
     updateStatus();
   };
   EduFlowApp.prototype.bindEvents = function() {
     var self = this;
-    var routes = ['dashboard', 'students', 'groups', 'teachers', 'admins', 'branches', 'attendance', 'employeeAttendance', 'payments', 'leads', 'homework', 'certificates', 'telegramBot', 'finance', 'reports', 'calendar', 'monitoring', 'aiCommand', 'settings'];
-    routes.forEach(function(route) {
+    ALL_ROUTES.forEach(function(route) {
       var btn = document.getElementById('nav-' + route);
       if (btn) btn.addEventListener('click', function(e) {
         e.preventDefault();
@@ -205,6 +220,7 @@ import { renderSettings } from './src/modules/settings.js';
     
     // Listen for back/forward browser buttons
     window.addEventListener('hashchange', function() {
+        if (!auth.isAuthenticated()) return;
         var hashRoute = window.location.hash.replace('#', '');
         if (hashRoute && self.currentRoute !== hashRoute) {
             self.navigate(hashRoute);
@@ -234,7 +250,7 @@ import { renderSettings } from './src/modules/settings.js';
     });
     // Login form
     var formLogin = document.getElementById('form-login');
-    if (formLogin) formLogin.addEventListener('submit', function(e) {
+    if (formLogin) formLogin.addEventListener('submit', async function(e) {
       e.preventDefault();
       var emailInput = document.getElementById('login-email');
       var passInput = document.getElementById('login-password');
@@ -243,20 +259,28 @@ import { renderSettings } from './src/modules/settings.js';
       var email = emailInput ? emailInput.value : '';
       var pass = passInput ? passInput.value : '';
       var remember = rememberCb ? rememberCb.checked : false;
-      var success = auth.login(email, pass, remember);
+      var success = await auth.login(email, pass, remember);
       if (success === 'locked') {
         if (errorAlert) {
           errorAlert.innerText = "❌ Juda ko'p xato urinish! 5 daqiqaga bloklandingiz.";
           errorAlert.style.display = 'block';
         }
+      } else if (success === 'fired') {
+        if (errorAlert) {
+          errorAlert.innerText = "❌ Hisobingiz faolsizlantirilgan! Administratorga murojaat qiling.";
+          errorAlert.style.display = 'block';
+        }
       } else if (success === true) {
         if (errorAlert) errorAlert.style.display = 'none';
+        if (passInput) passInput.value = '';
         var loginOverlay = document.getElementById('login-overlay');
         if (loginOverlay) loginOverlay.style.display = 'none';
         self.updateUserWidget();
         self.updateSidebarVisibility();
         self.navigate('dashboard');
         showToast('Xush kelibsiz, ' + auth.getCurrentUser().fullName + '!', 'success');
+        // FIX #7: Login bo'lganda ham branch selectni yangilash
+        self.populateBranchSelector();
       } else {
         if (errorAlert) {
           errorAlert.innerText = "❌ Kirish ma'lumotlari noto'g'ri!";
@@ -265,29 +289,7 @@ import { renderSettings } from './src/modules/settings.js';
         showToast("Email yoki parol noto'g'ri!", 'error');
       }
     });
-    // Quick fill buttons
-    var fills = [
-      { id: 'btn-fill-superadmin', email: 'admin@eduflow.uz', pass: 'admin123' },
-      { id: 'btn-fill-branchadmin', email: 'chilonzor@eduflow.uz', pass: 'admin123' },
-      { id: 'btn-fill-teacher', email: 'teacher1@eduflow.uz', pass: 'admin123' }
-    ];
-    fills.forEach(function(f) {
-      var btn = document.getElementById(f.id);
-      if (btn) btn.addEventListener('click', function() {
-        document.getElementById('login-email').value = f.email;
-        document.getElementById('login-password').value = f.pass;
-      });
-    });
-    // Reset DB button
-    var btnResetDb = document.getElementById('btn-reset-db');
-    if (btnResetDb) btnResetDb.addEventListener('click', function() {
-      showConfirm('Haqiqatdan ham butun tizim ma\'lumotlar bazasini tozalab, qayta yuklamoqchimisiz?', function() {
-        localStorage.clear();
-        sessionStorage.clear();
-        showToast('Eski kesh tozalandi! Sahifa yangilanmoqda...', 'warning');
-        setTimeout(function() { window.location.reload(); }, 1000);
-      });
-    });
+    // FIX #3: Demo login ma'lumotlari olib tashlandi — source kodda parol ko'rinmasligi kerak
     // Logout
     var logoutBtn = document.getElementById('btn-logout');
     if (logoutBtn) logoutBtn.addEventListener('click', function() {
@@ -309,25 +311,39 @@ import { renderSettings } from './src/modules/settings.js';
       showToast('Filial tanlandi: ' + branchSel.options[branchSel.selectedIndex].text, 'info');
       self.navigate(self.currentRoute);
     });
-    // FIX #15: Language selector notice
+    // FIX #15: Multi-language selector (uz / ru / en)
     var langSel = document.getElementById('lang-select');
     if (langSel) langSel.addEventListener('change', function() {
-      showToast("Til almashtirish tez kunda qo'shiladi!", 'info');
-      langSel.value = 'uz';
+      var activeLang = applyShellTranslations(langSel.value);
+      self.updateConnectivityBadge();
+      showToast(t('lang_changed', activeLang), 'info');
     });
-    // FIX #31: ESC key closes modals
+    // FIX #31: ESC key closes modals (never #login-overlay)
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape') {
         var modals = document.querySelectorAll('.modal-overlay');
         modals.forEach(function(m) {
-          if (m.style.display === 'flex') m.style.display = 'none';
+          if (m.id === 'login-overlay') return;
+          if (m.style.display === 'flex') {
+            if (m.id === 'modal-change-pass' || m.id === 'custom-confirm-modal' || m.id === 'custom-dynamic-modal') {
+              m.remove();
+            } else {
+              m.style.display = 'none';
+            }
+          }
         });
+        flushPendingSync();
       }
     });
-    // FIX #31: Backdrop click closes modals
+    // FIX #31: Backdrop click closes modals (never #login-overlay)
     document.addEventListener('click', function(e) {
-      if (e.target.classList.contains('modal-overlay')) {
-        e.target.style.display = 'none';
+      if (e.target.classList.contains('modal-overlay') && e.target.id !== 'login-overlay') {
+        if (e.target.id === 'modal-change-pass' || e.target.id === 'custom-confirm-modal' || e.target.id === 'custom-dynamic-modal') {
+          e.target.remove();
+        } else {
+          e.target.style.display = 'none';
+        }
+        flushPendingSync();
       }
     });
     // FIX #30: Hamburger menu
@@ -336,6 +352,10 @@ import { renderSettings } from './src/modules/settings.js';
       self.toggleMobileSidebar();
     });
     window.appRouter = function(route, options) { self.navigate(route, options); };
+  };
+  // FIX #7: Branch selector ni DB dan dinamik to'ldirish metodi
+  EduFlowApp.prototype.populateBranchSelector = function() {
+    refreshBranchSelector(auth.getActiveBranch(), auth.isBranchRestricted());
   };
   // FIX #30: Mobile sidebar toggle (with overlay)
   EduFlowApp.prototype.toggleMobileSidebar = function() {
@@ -411,11 +431,13 @@ import { renderSettings } from './src/modules/settings.js';
       }
     }, 80);
   };
-  function bootstrapApp() {
+  async function bootstrapApp() {
+    await db.ready();
     window.eduFlowApp = new EduFlowApp();
     window.eduFlowApp.init();
     // Register PWA Service Worker (v2.4.0) with custom update prompt
     if ('serviceWorker' in navigator) {
+      var hadController = !!navigator.serviceWorker.controller;
       navigator.serviceWorker.register('sw.js').then(function(reg) {
         console.log('EduFlow PWA Service Worker Registered!');
         reg.addEventListener('updatefound', function() {
@@ -432,10 +454,10 @@ import { renderSettings } from './src/modules/settings.js';
       })['catch'](function(err) {
         console.error('Service Worker registration failed:', err);
       });
-      // Reload page when new service worker activates
+      // Reload page only when replacing an existing active service worker
       var refreshing = false;
       navigator.serviceWorker.addEventListener('controllerchange', function() {
-        if (!refreshing) {
+        if (hadController && !refreshing) {
           refreshing = true;
           window.location.reload();
         }

@@ -1,16 +1,24 @@
 <!DOCTYPE html>
 <html lang="uz" data-theme="dark">
-<head><script>window.onerror = function(msg, url, line) { alert("Xato yuz berdi: " + msg + "\nQator: " + line); console.error("Xato: " + msg); }; window.addEventListener('unhandledrejection', function(event) { alert("Modul xatosi: " + event.reason); });</script>
+<head><script>
+  // Global xato tutuvchi — production-da foydalanuvchiga alert ko'rsatilmaydi
+  window.onerror = function(msg, url, line) {
+    console.error('[EduFlow Error]', msg, '| Qator:', line, '| URL:', url);
+    return false; // Brauzer default xato xabarini ham ko'rsatadi (DevTools)
+  };
+  window.addEventListener('unhandledrejection', function(event) {
+    console.error('[EduFlow Unhandled Promise Rejection]', event.reason);
+  });
+</script>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="EduFlow CRM v1.8.0 — O'quv markazlarini raqamlashtirish, o'quvchilar, moliya, davomat va AI boshqaruv tizimi.">
+  <meta name="description" content="EduFlow CRM v3.0.0 — O'quv markazlarini raqamlashtirish, o'quvchilar, moliya, davomat va AI boshqaruv tizimi.">
   <meta name="robots" content="index, follow">
 
-  <!-- CSP: Xavfsizlik qoidalari optimallashtirildi -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com; font-src https://cdnjs.cloudflare.com https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' https://www.gstatic.com; connect-src 'self' https://firestore.googleapis.com; img-src 'self' data:;">
+  <!-- CSP: Xavfsizlik qoidalari optimallashtirildi (https: allows user-configured Telegram Proxy URLs) -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com; font-src https://cdnjs.cloudflare.com https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' https://www.gstatic.com; connect-src 'self' https:; img-src 'self' data:;">
 
-  <!-- FIX #28: Version unified to v1.8.0 -->
-  <title>EduFlow CRM v1.8.0 — O'quv Markaz Boshqaruv Tizimi</title>
+  <title>EduFlow CRM v3.0.0 — O'quv Markaz Boshqaruv Tizimi</title>
 
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎓</text></svg>">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -146,6 +154,12 @@
             <span>Tizim Monitoringi</span>
           </button>
         </li>
+        <li class="nav-item">
+          <button id="nav-aiCommand" aria-label="AI Command Center">
+            <i class="fa-solid fa-robot" aria-hidden="true"></i>
+            <span>AI Command Center</span>
+          </button>
+        </li>
 
         <li class="nav-item">
           <button id="nav-settings" aria-label="Sozlamalar">
@@ -180,12 +194,9 @@
         <div class="header-branch-selector">
           <i class="fa-solid fa-building-user text-primary" aria-hidden="true"></i>
           <label for="global-branch-selector" class="sr-only">Filial tanlash</label>
+          <!-- FIX #7: Branch options are populated dynamically from db.get('branches') via app.js -->
           <select id="global-branch-selector" aria-label="Filialni tanlash">
             <option value="all">Barcha Filiallar (Umumiy)</option>
-            <option value="br-1">Chilonzor Filiali</option>
-            <option value="br-2">Yunusobod Filiali</option>
-            <option value="br-3">Samarqand Filiali</option>
-            <option value="br-4">Buxoro Filiali</option>
           </select>
         </div>
 
@@ -195,6 +206,8 @@
             <label for="lang-select" class="sr-only">Til</label>
             <select id="lang-select" class="form-select-sm" aria-label="Tizim tilini tanlash">
               <option value="uz">O'zbekcha</option>
+              <option value="ru">Русский</option>
+              <option value="en">English</option>
             </select>
           </div>
 

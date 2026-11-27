@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { hashPassword, openModal, showToast } from '../utils/helpers.js';
+import { hashPassword, hashPasswordAsync, openModal, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
 
   var SESSION_KEY = 'eduflow_session';
@@ -36,14 +36,23 @@ import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
   }
   function AuthModule() {
     this.currentUser = this.loadSession();
-    this.activeBranchId = 'all';
+    this.activeBranchId = (this.currentUser && this.currentUser.branchId && this.currentUser.branchId !== 'all')
+      ? this.currentUser.branchId
+      : 'all';
   }
   AuthModule.prototype.loadSession = function() {
     var raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     try { return JSON.parse(raw); } catch(e) { return null; }
   };
-  AuthModule.prototype.login = function(email, password, remember) {
+  AuthModule.prototype.verifyPassword = async function(plainText, storedHash) {
+    if (!plainText || !storedHash) return false;
+    if (String(storedHash).indexOf('efp$') === 0) {
+      return (await hashPasswordAsync(plainText)) === storedHash;
+    }
+    return hashPassword(plainText) === storedHash;
+  };
+  AuthModule.prototype.login = async function(email, password, remember) {
     // FIX: Brute force check
     var lockMins = isLockedOut();
     if (lockMins > 0) {
@@ -54,10 +63,10 @@ import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
     var cleanEmail = String(email || '').trim().toLowerCase();
     var cleanPass = String(password || '').trim();
     if (!cleanEmail || !cleanPass) return false;
-    var inputHash = hashPassword(cleanPass);
     var user = users.find(function(u) { return u && String(u.email || '').trim().toLowerCase() === cleanEmail; });
+    var passwordMatches = user ? await this.verifyPassword(cleanPass, user.passwordHash) : false;
     // FIX #17: Generic error — email mavjudligini oshkor etmaslik
-    if (!user || user.passwordHash !== inputHash) {
+    if (!user || !passwordMatches) {
       recordFailedAttempt();
       var s = getBruteState();
       var remaining = 5 - (s.count || 0);
@@ -66,8 +75,21 @@ import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
       }
       return false;
     }
+    if (user.isFired || user.isActive === false) {
+      showToast("Sizning hisobingiz faolsizlantirilgan! Administratorga murojaat qiling.", 'error');
+      return 'fired';
+    }
     clearBruteState();
+    // Auto-upgrade legacy DJB2 hash to PBKDF2 on successful login
+    if (String(user.passwordHash || '').indexOf('ef$') === 0) {
+      var upgradedHash = await hashPasswordAsync(cleanPass);
+      if (upgradedHash && upgradedHash.indexOf('efp$') === 0) {
+        db.update('users', user.id, { passwordHash: upgradedHash });
+        user.passwordHash = upgradedHash;
+      }
+    }
     this.currentUser = user;
+    this.activeBranchId = (user.branchId && user.branchId !== 'all') ? user.branchId : 'all';
     var sessionData = { id: user.id, code: user.code, fullName: user.fullName, email: user.email, role: user.role, branchId: user.branchId, phone: user.phone };
     if (remember) {
       localStorage.setItem(SESSION_KEY, JSON.stringify(sessionData));
@@ -78,28 +100,47 @@ import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
   };
   AuthModule.prototype.logout = function() {
     this.currentUser = null;
+    this.activeBranchId = 'all';
     localStorage.removeItem(SESSION_KEY);
     sessionStorage.removeItem(SESSION_KEY);
     showToast('Tizimdan chiqdingiz', 'info');
   };
   AuthModule.prototype.isAuthenticated = function() { return !!this.currentUser; };
   AuthModule.prototype.getCurrentUser = function() { return this.currentUser; };
-  AuthModule.prototype.setActiveBranch = function(bId) { this.activeBranchId = bId; };
-  AuthModule.prototype.getActiveBranch = function() { return this.activeBranchId || 'all'; };
+  AuthModule.prototype.isBranchRestricted = function() {
+    return !!(this.currentUser && this.currentUser.branchId && this.currentUser.branchId !== 'all');
+  };
+  AuthModule.prototype.setActiveBranch = function(bId) {
+    if (this.isBranchRestricted()) {
+      this.activeBranchId = this.currentUser.branchId;
+      return;
+    }
+    this.activeBranchId = bId || 'all';
+  };
+  AuthModule.prototype.getActiveBranch = function() {
+    if (this.isBranchRestricted()) return this.currentUser.branchId;
+    return this.activeBranchId || 'all';
+  };
   AuthModule.prototype.hasPermission = function(route) {
     if (!this.currentUser) return false;
     // SEV-1-B FIX: Re-validate role from DB on every check — prevents localStorage tampering
     var dbUser = db.getById('users', this.currentUser.id);
-    if (!dbUser) {
-      // User deleted from DB but still has session — force logout
+    if (!dbUser || dbUser.isFired || dbUser.isActive === false) {
+      // User deleted or deactivated from DB — force logout
       this.currentUser = null;
+      this.activeBranchId = 'all';
       localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
       return false;
     }
-    // Sync role from DB (always trust DB, not the stored session)
+    // Sync role and profile from DB (always trust DB, not the stored session)
     this.currentUser.role = dbUser.role;
     this.currentUser.branchId = dbUser.branchId;
+    this.currentUser.fullName = dbUser.fullName;
+    this.currentUser.email = dbUser.email;
+    if (dbUser.branchId && dbUser.branchId !== 'all') {
+      this.activeBranchId = dbUser.branchId;
+    }
     var allowed = ROLE_PERMISSIONS[dbUser.role] || [];
     return allowed.indexOf(route) !== -1;
   };
@@ -107,4 +148,4 @@ import { ROLE_LABELS, ROLE_PERMISSIONS } from '../types/index.js';
 
   // ==========================================
 
-export { auth, SESSION_KEY, BRUTE_KEY };
+export { auth, SESSION_KEY, BRUTE_KEY, getBruteState };

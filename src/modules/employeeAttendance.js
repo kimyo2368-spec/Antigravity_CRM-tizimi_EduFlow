@@ -1,19 +1,26 @@
 import { db } from '../services/db.js';
 import { auth } from '../services/auth.js';
-import { closeModal, escapeHTML, openModal, showConfirm, showToast } from '../utils/helpers.js';
+import { closeModal, escapeHTML, genId, getTashkentDateISO, openModal, showConfirm, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS } from '../types/index.js';
 
+  var empAttDate = getTashkentDateISO();
+
   function renderEmployeeAttendance() {
+    if (!empAttDate) empAttDate = getTashkentDateISO();
     var container = document.getElementById('module-content');
     if (!container) return;
     var ab = auth.getActiveBranch();
-    var allUsers = db.get('users', function(u) { return (ab === 'all' || u.branchId === ab) && u.role !== 'student' && u.role !== 'parent'; });
+    var allUsers = db.get('users', function(u) { return u && !u.isFired && u.isActive !== false && (ab === 'all' || u.branchId === ab || u.branchId === 'all') && u.role !== 'student' && u.role !== 'parent'; });
     var empAttendance = db.get('employeeAttendance');
+    var empAttMap = {};
+    empAttendance.forEach(function(a) {
+      if (a && a.date === empAttDate && a.employeeId) empAttMap[a.employeeId] = a;
+    });
     // Sort users alphabetically
     allUsers.sort(function(a, b) { return a.fullName.localeCompare(b.fullName); });
     var rowsHTML = '';
     allUsers.forEach(function(u) {
-      var rec = empAttendance.find(function(a) { return a.employeeId === u.id && a.date === empAttDate; });
+      var rec = empAttMap[u.id];
       var status = rec ? rec.status : 'unknown';
       var timeIn = rec ? (rec.timeIn || '') : '';
       var timeOut = rec ? (rec.timeOut || '') : '';
@@ -26,8 +33,7 @@ import { ROLE_LABELS } from '../types/index.js';
         '<option value="absent" ' + (status === 'absent' ? 'selected' : '') + '>Kelmadi</option>' +
         '<option value="excused" ' + (status === 'excused' ? 'selected' : '') + '>Sababli</option>' +
       '</select>';
-      var roleLabels = { 'teacher': 'Ustoz', 'branch_admin': 'Filial Admin', 'manager': 'Menejer', 'cashier': 'Kassir', 'call_center': 'Call Center', 'super_admin': 'Super Admin' };
-      var rLabel = roleLabels[u.role] || u.role;
+      var rLabel = ROLE_LABELS[u.role] || u.role;
       rowsHTML += '<tr style="border-bottom:1px solid var(--border-color);">' +
         '<td style="padding:12px;"><strong>' + escapeHTML(u.fullName) + '</strong><br><small class="text-muted">' + rLabel + '</small></td>' +
         '<td style="padding:12px;">' + selectHTML + '</td>' +
@@ -60,15 +66,13 @@ import { ROLE_LABELS } from '../types/index.js';
     var dateInput = document.getElementById('emp-att-date');
     if (dateInput) dateInput.addEventListener('change', function() { empAttDate = dateInput.value; renderEmployeeAttendance(); });
     // Handle updates
-    function updateEmpAttendance(empId, key, value) {
+    function updateEmpAttendanceFields(empId, fields) {
       var rec = db.get('employeeAttendance').find(function(a) { return a.employeeId === empId && a.date === empAttDate; });
       if (rec) {
-        var updates = {};
-        updates[key] = value;
-        db.update('employeeAttendance', rec.id, updates);
+        db.update('employeeAttendance', rec.id, fields);
       } else {
-        var payload = { id: crypto.randomUUID(), employeeId: empId, date: empAttDate, status: 'unknown', timeIn: '', timeOut: '' };
-        payload[key] = value;
+        var payload = { id: genId('ea'), employeeId: empId, date: empAttDate, status: 'unknown', timeIn: '', timeOut: '' };
+        Object.keys(fields).forEach(function(k) { payload[k] = fields[k]; });
         db.insert('employeeAttendance', payload);
       }
       showToast('Saqlandi', 'info');
@@ -77,19 +81,19 @@ import { ROLE_LABELS } from '../types/index.js';
     var selects = document.querySelectorAll('.emp-att-select');
     selects.forEach(function(sel) {
       sel.addEventListener('change', function() {
-        updateEmpAttendance(this.dataset.empid, 'status', this.value);
-        // disable time inputs if absent/excused
         var tr = this.closest('tr');
         var inInp = tr.querySelector('.emp-att-timein');
         var outInp = tr.querySelector('.emp-att-timeout');
+        var fields = { status: this.value };
         if (this.value === 'absent' || this.value === 'excused') {
           inInp.disabled = true; outInp.disabled = true;
           inInp.value = ''; outInp.value = '';
-          updateEmpAttendance(this.dataset.empid, 'timeIn', '');
-          updateEmpAttendance(this.dataset.empid, 'timeOut', '');
+          fields.timeIn = '';
+          fields.timeOut = '';
         } else {
           inInp.disabled = false; outInp.disabled = false;
         }
+        updateEmpAttendanceFields(this.dataset.empid, fields);
         // update color
         this.style.borderColor = this.value === 'present' ? 'var(--color-success)' : this.value === 'absent' ? 'var(--color-danger)' : this.value === 'excused' ? 'var(--color-warning)' : '';
         this.style.color = this.style.borderColor;
@@ -97,11 +101,11 @@ import { ROLE_LABELS } from '../types/index.js';
     });
     var timeIns = document.querySelectorAll('.emp-att-timein');
     timeIns.forEach(function(inp) {
-      inp.addEventListener('change', function() { updateEmpAttendance(this.dataset.empid, 'timeIn', this.value); });
+      inp.addEventListener('change', function() { updateEmpAttendanceFields(this.dataset.empid, { timeIn: this.value }); });
     });
     var timeOuts = document.querySelectorAll('.emp-att-timeout');
     timeOuts.forEach(function(inp) {
-      inp.addEventListener('change', function() { updateEmpAttendance(this.dataset.empid, 'timeOut', this.value); });
+      inp.addEventListener('change', function() { updateEmpAttendanceFields(this.dataset.empid, { timeOut: this.value }); });
     });
   }
 

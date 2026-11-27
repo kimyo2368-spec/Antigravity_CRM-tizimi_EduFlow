@@ -1,6 +1,6 @@
 import { db } from '../services/db.js';
 import { auth } from '../services/auth.js';
-import { closeModal, delegateClicks, escapeHTML, openModal, showConfirm, showToast } from '../utils/helpers.js';
+import { closeModal, delegateClicks, escapeHTML, genId, generateCode, openModal, refreshBranchSelector, showConfirm, showToast } from '../utils/helpers.js';
 import { ROLE_LABELS } from '../types/index.js';
 
   function renderBranches() {
@@ -79,19 +79,23 @@ import { ROLE_LABELS } from '../types/index.js';
       'delete-branch': function(btn) {
         var id = btn.dataset.id;
         var name = btn.dataset.name;
-        showConfirm("Haqiqatdan ham '" + escapeHTML(name) + "' filialini o'chirib tashlamoqchimisiz? Diqqat, ushbu filialga tegishli ma'lumotlar muammoga uchrashi mumkin!", function() {
-          db.delete('branches', id);
+        var brStudents = db.get('students', function(s) { return s.branchId === id; });
+        var brGroups = db.get('groups', function(g) { return g.branchId === id; });
+        var brUsers = db.get('users', function(u) { return u.branchId === id; });
+        var brLeads = db.get('leads', function(l) { return l.branchId === id; });
+        var depMsg = '';
+        if (brStudents.length + brGroups.length + brUsers.length + brLeads.length > 0) {
+          depMsg = "\nBog'langan yozuvlar: " + brStudents.length + " ta o'quvchi, " + brGroups.length + " ta guruh, " + brUsers.length + " ta xodim, " + brLeads.length + " ta lid (filialsiz holatga o'tkaziladi).";
+        }
+        showConfirm("Haqiqatdan ham '" + name + "' filialini o'chirib tashlamoqchimisiz?" + depMsg, function() {
+          db.remove('branches', id);
+          brStudents.forEach(function(s) { db.update('students', s.id, { branchId: '' }); });
+          brGroups.forEach(function(g) { db.update('groups', g.id, { branchId: '' }); });
+          brUsers.forEach(function(u) { db.update('users', u.id, { branchId: 'all' }); });
+          brLeads.forEach(function(l) { db.update('leads', l.id, { branchId: '' }); });
+          if (auth.getActiveBranch() === id) auth.setActiveBranch('all');
           showToast("Filial o'chirildi!", 'success');
-          var bSel = document.getElementById('global-branch-selector');
-          if (bSel) {
-            var opts = '<option value="all">🌐 Barcha filiallar (Global)</option>';
-            db.get('branches').forEach(function(br) {
-              opts += '<option value="' + br.id + '">📍 ' + escapeHTML(br.name) + '</option>';
-            });
-            var currentVal = bSel.value;
-            bSel.innerHTML = opts;
-            bSel.value = currentVal;
-          }
+          refreshBranchSelector(auth.getActiveBranch(), auth.isBranchRestricted());
           renderBranches();
         });
       },
@@ -103,8 +107,8 @@ import { ROLE_LABELS } from '../types/index.js';
     if (formAdd) formAdd.addEventListener('submit', function(e) {
       e.preventDefault();
       db.insert('branches', {
-        id: crypto.randomUUID(),
-        code: 'BR-' + String(db.get('branches').length + 1).padStart(6, '0'),
+        id: genId('br'),
+        code: generateCode('BRANCH', 'branches'),
         name: document.getElementById('br-name').value.trim(),
         address: document.getElementById('br-address').value.trim(),
         phone: document.getElementById('br-phone').value.trim(),
@@ -112,17 +116,7 @@ import { ROLE_LABELS } from '../types/index.js';
       });
       showToast("Yangi filial qo'shildi!", 'success');
       closeModal('modal-branch-add');
-      // Update global branch selector
-      var bSel = document.getElementById('global-branch-selector');
-      if (bSel) {
-        var opts = '<option value="all">🌐 Barcha filiallar (Global)</option>';
-        db.get('branches').forEach(function(br) {
-          opts += '<option value="' + br.id + '">📍 ' + escapeHTML(br.name) + '</option>';
-        });
-        var currentVal = bSel.value;
-        bSel.innerHTML = opts;
-        bSel.value = currentVal;
-      }
+      refreshBranchSelector(auth.getActiveBranch(), auth.isBranchRestricted());
       renderBranches();
     });
     var formEdit = document.getElementById('form-branch-edit');
@@ -137,17 +131,7 @@ import { ROLE_LABELS } from '../types/index.js';
       });
       showToast("Filial ma'lumotlari yangilandi!", 'success');
       closeModal('modal-branch-edit');
-      // Update global branch selector
-      var bSel = document.getElementById('global-branch-selector');
-      if (bSel) {
-        var opts = '<option value="all">🌐 Barcha filiallar (Global)</option>';
-        db.get('branches').forEach(function(br) {
-          opts += '<option value="' + br.id + '">📍 ' + escapeHTML(br.name) + '</option>';
-        });
-        var currentVal = bSel.value;
-        bSel.innerHTML = opts;
-        bSel.value = currentVal;
-      }
+      refreshBranchSelector(auth.getActiveBranch(), auth.isBranchRestricted());
       renderBranches();
     });
   }
